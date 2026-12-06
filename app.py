@@ -145,7 +145,11 @@ def analyze():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "model": "PneumoNet Lite", "version": "1.0.0"})
+    return jsonify({
+        "status": "ok",
+        "model": "PneumoNet",
+        "version": "2.1.0"
+    })
 
 
 
