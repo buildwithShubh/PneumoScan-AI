@@ -1,0 +1,43 @@
+{
+    "model_name": "PneumoNet",
+    "architecture": "Custom 4-Block CNN",
+    "input_shape": [
+        128,
+        128,
+        3
+    ],
+    "classes": [
+        "Normal",
+        "Pneumonia"
+    ],
+    "class_mapping": {
+        "NORMAL": 0,
+        "PNEUMONIA": 1
+    },
+    "threshold": 0.5,
+    "grad_cam_layer": "conv4_gradcam",
+    "version": "2.1.0",
+    "trained_on": "Kaggle Chest X-Ray Dataset",
+    "train_samples": 4434,
+    "validation_samples": 782,
+    "test_samples": 624,
+    "test_loss": 0.5673,
+    "test_accuracy": 82.69,
+    "test_auc": 0.9464,
+    "test_precision": 0.7878,
+    "test_recall": 0.9897,
+    "test_f1_score": 0.8773,
+    "test_specificity": 0.5556,
+    "preprocessing": {
+        "image_size": [
+            128,
+            128
+        ],
+        "color_mode": "RGB",
+        "normalization": "divide_by_255",
+        "aspect_ratio_preserved": true,
+        "resize_method": "LANCZOS",
+        "padding": "black",
+        "position": "center"
+    }
+}

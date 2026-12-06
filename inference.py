@@ -65,8 +65,6 @@ def get_model():
     return _model, _meta
 
 
-
-
 # ─── IMAGE PREPROCESSING ──────────────────────────
 
 def preprocess_xray(
@@ -80,8 +78,6 @@ def preprocess_xray(
     RGB → Aspect Ratio Preserving Resize
     → Center Padding → Normalize [0,1]
     """
-
-
     try:
         # 1. Decode image
         image = Image.open(
