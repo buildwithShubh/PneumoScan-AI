@@ -19,55 +19,113 @@ os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 import tensorflow as tf
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "pneumonet.keras")
-META_PATH  = os.path.join(os.path.dirname(__file__), "model", "metadata.json")
+MODEL_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "model_aspect",
+    "pneumonet.keras"
+)
 
+META_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "model_aspect",
+    "metadata.json"
+) 
+ 
 # ─── LOAD MODEL & META ────────────────────────────────────────────────────────
 _model = None
-_meta  = None
+_meta = None
 
 def get_model():
     global _model, _meta
+
     if _model is None:
-        _model = tf.keras.models.load_model(MODEL_PATH)
-        with open(META_PATH) as f:
+        if not os.path.exists(MODEL_PATH):
+            raise FileNotFoundError(
+                f"Model not found: {MODEL_PATH}"
+            )
+
+        if not os.path.exists(META_PATH):
+            raise FileNotFoundError(
+                f"Metadata not found: {META_PATH}"
+            )
+
+        _model = tf.keras.models.load_model(
+            MODEL_PATH,
+            compile=False
+        )
+
+        with open(META_PATH, "r") as f:
             _meta = json.load(f)
+
+        print("Model loaded successfully!")
+        print("Model input:", _model.input_shape)
+        print("Model output:", _model.output_shape)
+        print("Metadata:", _meta)
+
     return _model, _meta
 
 
-# ─── IMAGE PREPROCESSING ──────────────────────────────────────────────────────
-def preprocess_xray(image_bytes: bytes, target_size: tuple = (128, 128)) -> np.ndarray:
+
+
+# ─── IMAGE PREPROCESSING ──────────────────────────
+
+def preprocess_xray(
+    image_bytes: bytes,
+    target_size: tuple = (128, 128)
+) -> np.ndarray:
     """
-    Preprocess chest X-ray image for model input.
-    Pipeline: decode → grayscale equalization → CLAHE → normalize → resize → RGB stack
+    Preprocess X-ray exactly like the training pipeline.
+
+    Pipeline:
+    RGB → Aspect Ratio Preserving Resize
+    → Center Padding → Normalize [0,1]
     """
-    # Decode image bytes
-    nparr = np.frombuffer(image_bytes, np.uint8)
-    img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    if img_bgr is None:
-        raise ValueError("Failed to decode image. Ensure it's a valid PNG/JPG.")
 
-    # Convert to grayscale for histogram equalization
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
 
-    # CLAHE – Contrast Limited Adaptive Histogram Equalization
-    # Enhances local contrast, critical for X-ray detail
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    equalized = clahe.apply(gray)
+    try:
+        # 1. Decode image
+        image = Image.open(
+            io.BytesIO(image_bytes)
+        ).convert("RGB")
 
-    # Denoise with bilateral filter (preserves edges)
-    denoised = cv2.bilateralFilter(equalized, d=9, sigmaColor=75, sigmaSpace=75)
+        # 2. Preserve aspect ratio using LANCZOS
+        image.thumbnail(
+            (target_size[1], target_size[0]),
+            Image.Resampling.LANCZOS
+        )
 
-    # Resize to model input
-    resized = cv2.resize(denoised, target_size, interpolation=cv2.INTER_LANCZOS4)
+        # 3. Create black canvas
+        canvas = Image.new(
+            "RGB",
+            (target_size[1], target_size[0]),
+            (0, 0, 0)
+        )
 
-    # Normalize to [0, 1]
-    normalized = resized.astype(np.float32) / 255.0
+        # 4. Center the resized image
+        x_offset = (target_size[1] - image.width) // 2
+        y_offset = (target_size[0] - image.height) // 2
 
-    # Stack as RGB (model expects 3 channels)
-    rgb = np.stack([normalized, normalized, normalized], axis=-1)
+        canvas.paste(
+            image,
+            (x_offset, y_offset)
+        )
 
-    return rgb  # (H, W, 3) float32
+        # 5. Convert to NumPy float32
+        image_array = np.asarray(
+            canvas,
+            dtype=np.float32
+        )
+
+        # 6. Normalize to [0,1]
+        image_array = image_array / 255.0
+
+        return image_array
+
+    except Exception as e:
+        raise ValueError(
+            f"Invalid or unsupported image: {str(e)}"
+        ) from e
+
 
 
 def preprocess_for_display(image_bytes: bytes, target_size: tuple = (400, 400)) -> str:
@@ -85,7 +143,12 @@ def preprocess_for_display(image_bytes: bytes, target_size: tuple = (400, 400)) 
 
 
 # ─── GRAD-CAM ─────────────────────────────────────────────────────────────────
-def compute_gradcam(model, img_array: np.ndarray, layer_name: str) -> np.ndarray:
+def compute_gradcam(
+    model,
+    img_array: np.ndarray,
+    layer_name: str,
+    target_class: int = 1
+) -> np.ndarray:
     """
     Gradient-weighted Class Activation Mapping.
     Returns a normalized heatmap (H, W) float32 in [0,1].
@@ -108,29 +171,60 @@ def compute_gradcam(model, img_array: np.ndarray, layer_name: str) -> np.ndarray
 
     input_tensor = tf.cast(img_array[np.newaxis, ...], tf.float32)
 
+     
+     
     with tf.GradientTape() as tape:
         tape.watch(input_tensor)
-        conv_outputs, predictions = grad_model(input_tensor)
-        # For binary classification, use the single output
-        loss = predictions[:, 0]
 
-    # Gradients of loss w.r.t. conv feature maps
+        # Forward pass MUST be inside GradientTape
+        conv_outputs, predictions = grad_model(
+            input_tensor,
+            training=False
+        )
+
+        # Select target class
+        pneumonia_probability = predictions[:, 0]
+
+        if target_class == 1:
+            loss = pneumonia_probability
+        else:
+            loss = 1.0 - pneumonia_probability
+
+    # Calculate gradients outside the tape context
     grads = tape.gradient(loss, conv_outputs)
 
-    # Global average pooling of gradients → importance weights
-    pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+    if grads is None:
+        raise ValueError(
+            "Grad-CAM gradients are None. "
+            "Check model layer connectivity."
+        )
 
-    # Weight the feature maps
+    # Global average pooling
+    pooled_grads = tf.reduce_mean(
+        grads, axis=(0, 1, 2)
+    )
+
+    # Feature maps
     conv_outputs = conv_outputs[0]
-    heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]
-    heatmap = tf.squeeze(heatmap)
 
-    # ReLU + normalize
+    heatmap = tf.reduce_sum(
+        conv_outputs * pooled_grads,
+        axis=-1
+    )
+
+    # ReLU and normalization
     heatmap = tf.maximum(heatmap, 0)
-    if tf.reduce_max(heatmap) > 0:
-        heatmap = heatmap / tf.reduce_max(heatmap)
+
+    max_value = tf.reduce_max(heatmap)
+
+    heatmap = tf.cond(
+        max_value > 0,
+        lambda: heatmap / max_value,
+        lambda: tf.zeros_like(heatmap)
+    )
 
     return heatmap.numpy()
+
 
 
 def overlay_gradcam(image_bytes: bytes, heatmap: np.ndarray,
@@ -191,7 +285,13 @@ def predict(image_bytes: bytes) -> dict:
 
     # 4. Grad-CAM
     gradcam_layer = meta.get("grad_cam_layer", "conv4_gradcam")
-    heatmap = compute_gradcam(model, preprocessed, gradcam_layer)
+    target_class = 1 if label == "Pneumonia" else 0
+
+    heatmap = compute_gradcam(
+    model,
+    preprocessed,
+    gradcam_layer,
+    target_class=target_class)
     gradcam_b64 = overlay_gradcam(image_bytes, heatmap)
 
     # 5. Enhanced display image
@@ -202,61 +302,106 @@ def predict(image_bytes: bytes) -> dict:
     # 6. Auxiliary metrics
     findings = _generate_findings(label, raw_prob, heatmap)
 
+    activation_area_pct = round(
+    float(np.mean(heatmap > 0.5)) * 100, 1
+)
+
     return {
-        "label": label,
-        "probability": round(raw_prob, 4),
-        "confidence": confidence_pct,
-        "is_pneumonia": label == "Pneumonia",
-        "risk_level": _risk_level(label, confidence_pct),
-        "enhanced_b64": enhanced_b64,
-        "gradcam_b64": gradcam_b64,
-        "findings": findings,
-        "inference_time_ms": inference_ms,
-        "model_name": meta["model_name"],
-        "architecture": meta["architecture"],
-        "preprocessing": [
-            "CLAHE contrast enhancement",
-            "Bilateral denoising filter",
-            "Lanczos resize to 128×128",
-            "Per-pixel normalization [0,1]",
-            "RGB channel stacking"
-        ]
+         "label": label,
+    "probability": round(raw_prob, 4),
+    "confidence": confidence_pct,
+    "threshold": round(float(threshold), 4),
+    "is_pneumonia": label == "Pneumonia",
+    "risk_level": _risk_level(label, confidence_pct),
+    "activation_area_pct": activation_area_pct,
+    "enhanced_b64": enhanced_b64,
+    "gradcam_b64": gradcam_b64,
+    "findings": findings,
+    "inference_time_ms": inference_ms,
+    "model_name": meta["model_name"],
+    "architecture": meta["architecture"],
+    "preprocessing": [
+        "RGB color conversion",
+        "Aspect ratio preserving resize using LANCZOS",
+        "Black padding",
+        "Center alignment",
+        "Float32 conversion",
+        "Pixel normalization [0,1]"
+]
     }
 
 
 def _risk_level(label: str, confidence: float) -> dict:
     if label == "Normal":
-        return {"level": "Low", "color": "#2ed573", "description": "No significant abnormality detected"}
+        return {
+            "level": "Normal Prediction",
+            "color": "#2ed573",
+            "description": "Model predicts Normal"
+        }
+
     if confidence >= 90:
-        return {"level": "Critical", "color": "#ff4757", "description": "High-confidence pneumonia indicators"}
+        return {
+            "level": "High Confidence",
+            "color": "#ff4757",
+            "description": "High model confidence in Pneumonia prediction"
+        }
+
     if confidence >= 75:
-        return {"level": "High", "color": "#ff6b35", "description": "Strong pneumonia indicators present"}
-    return {"level": "Moderate", "color": "#ffa502", "description": "Possible pneumonia — further review advised"}
+        return {
+            "level": "Moderate Confidence",
+            "color": "#ff6b35",
+            "description": "Moderate model confidence in Pneumonia prediction"
+        }
+
+    return {
+        "level": "Lower Confidence",
+        "color": "#ffa502",
+        "description": "Lower model confidence in Pneumonia prediction"
+    }
 
 
-def _generate_findings(label: str, prob: float, heatmap: np.ndarray) -> list:
-    """Generate interpretable findings based on prediction and heatmap."""
+
+def _generate_findings(
+    label: str,
+    prob: float,
+    heatmap: np.ndarray
+) -> list:
+    """
+    Generate model-based findings.
+    These are AI outputs, not clinical observations.
+    """
+
     activation_mean = float(np.mean(heatmap))
-    activation_max  = float(np.max(heatmap))
-    hot_region_pct  = round(float(np.mean(heatmap > 0.5)) * 100, 1)
+    activation_max = float(np.max(heatmap))
+    hot_region_pct = round(
+        float(np.mean(heatmap > 0.5)) * 100, 1
+    )
 
-    base = [
-        f"Model confidence: {round(prob*100,1)}% pneumonia probability",
-        f"Grad-CAM activation peak: {round(activation_max*100,1)}% intensity",
-        f"High-activation region covers ~{hot_region_pct}% of image"
+    findings = [
+        f"Predicted class: {label}",
+        f"Pneumonia probability: {prob * 100:.2f}%",
+        f"Grad-CAM peak activation: {activation_max * 100:.1f}%",
+        f"Mean Grad-CAM activation: {activation_mean * 100:.1f}%",
+        f"High-activation image area: {hot_region_pct}%"
     ]
 
     if label == "Pneumonia":
-        specific = [
-            "Increased opacity consistent with consolidation",
-            "Air-space opacification pattern detected",
-            "Asymmetric density distribution noted in scan"
-        ]
+        findings.append(
+            "The model classified this X-ray as Pneumonia."
+        )
     else:
-        specific = [
-            "Lung fields appear clear — no focal consolidation",
-            "No significant pleural effusion detected",
-            "Cardiomediastinal silhouette within expected range"
-        ]
+        findings.append(
+            "The model classified this X-ray as Normal."
+        )
 
-    return base + specific
+    findings.append(
+        "Grad-CAM highlights image regions influencing "
+        "the model prediction. It does not confirm pathology."
+    )
+
+    findings.append(
+        "This AI prediction is for research purposes only "
+        "and is not a medical diagnosis."
+    )
+
+    return findings
